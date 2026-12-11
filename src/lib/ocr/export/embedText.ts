@@ -8,6 +8,22 @@ import { placeWords } from "./placeWords";
 /** The name the text's font goes by in each page's resources. */
 const FONT_TAG = "FolioOcr";
 
+type PdfLib = typeof import("pdf-lib");
+
+/** Takes the invisible text Folio added earlier off a page, leaving whatever else the page draws. */
+function removeOcrLayer(lib: PdfLib, page: import("pdf-lib").PDFPage) {
+  page.node.normalize();
+  const contents = page.node.Contents();
+  if (!(contents instanceof lib.PDFArray)) return;
+  for (let i = contents.size() - 1; i >= 0; i--) {
+    const stream = page.doc.context.lookup(contents.get(i));
+    if (!(stream instanceof lib.PDFRawStream)) continue;
+    let text = "";
+    try { text = new TextDecoder("latin1").decode(lib.decodePDFRawStream(stream).decode()); } catch { continue; }
+    if (text.includes(`/${FONT_TAG}`) && /\s3 Tr\s/.test(text)) contents.remove(i);
+  }
+}
+
 /**
  * Returns `bytes` with the words of `pages` (page number to recognized text items) laid invisibly over those pages.
  * `embedded` lists pages that already carry text from an earlier copy, so the list the copy records stays complete.
@@ -15,7 +31,7 @@ const FONT_TAG = "FolioOcr";
  * The file is rewritten, not appended to, so anything that depends on its exact bytes (a digital signature) would
  * stop being valid, and an encrypted file can't be read at all: the caller checks for both first (see copyWithText).
  */
-export async function embedRecognizedText(bytes: Uint8Array, pages: ReadonlyMap<number, unknown[]>, embedded: ReadonlySet<number>) {
+export async function embedRecognizedText(bytes: Uint8Array, pages: ReadonlyMap<number, unknown[]>, embedded: ReadonlySet<number>, replace: ReadonlySet<number> = new Set()) {
   const lib = await import("pdf-lib");
   const doc = await lib.PDFDocument.load(bytes, { updateMetadata: false });
   const font = await doc.embedFont(lib.StandardFonts.Helvetica);
@@ -27,6 +43,8 @@ export async function embedRecognizedText(bytes: Uint8Array, pages: ReadonlyMap<
   let unsupported = false;
   for (const [n, items] of pages) {
     if (n < 1 || n > doc.getPageCount()) continue;
+    // A page read again: the old invisible text goes first, so the copy doesn't carry two layers.
+    if (replace.has(n)) removeOcrLayer(lib, doc.getPage(n - 1));
     const runs = placeWords(items as TextItem[], widthOfEm, supported);
     if (runs === null) { unsupported = true; continue; }
     if (!runs.length) continue;

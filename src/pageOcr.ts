@@ -4,6 +4,7 @@ import type { PSM, Worker as OcrWorker } from "tesseract.js";
 import { startOcrWorker, MissingScanPack } from "./ocrWorker";
 import { ocrSession } from "./lib/ocr/session/OcrSession";
 import { toItems } from "./lib/ocr/text/words";
+import { estimateTilt, lineToOriginal, MIN_TILT, straighten } from "./lib/ocr/text/deskew";
 import { area, boxOf, dropDuplicates } from "./lib/ocr/text/geometry";
 import { imageCover, isScanLike, SCAN_TEXT_COVER, textCover } from "./lib/ocr/text/scan";
 import type { Box, TextItem } from "./lib/ocr/types";
@@ -21,7 +22,7 @@ async function hasPageImage(page: PDFPageProxy) {
   return fnArray.some(op => IMAGE_OPS.has(op));
 }
 
-async function readWords(page: PDFPageProxy, worker: OcrWorker, signal: AbortSignal, maxSide = 2400, maxScale = 3): Promise<ReturnType<typeof toItems>> {
+async function readWords(page: PDFPageProxy, worker: OcrWorker, signal: AbortSignal, maxSide = 2400, maxScale = 3, level = false): Promise<ReturnType<typeof toItems>> {
   signal.throwIfAborted();
   // Read at a consistent resolution even in fit-page mode. Bound both dimensions on oversized scans.
   const base = page.getViewport({ scale: 1 });
@@ -38,7 +39,25 @@ async function readWords(page: PDFPageProxy, worker: OcrWorker, signal: AbortSig
     signal.throwIfAborted();
     // A language switch or document close can terminate the worker during image encoding.
     // Encode here so we can check ownership before Tesseract posts its recognition job.
-    const png = await new Promise<Blob>((resolve, reject) => canvas.toBlob(blob => {
+    // A page read by hand is first turned level if it was scanned crooked.
+    let toOriginal: ((x: number, y: number) => [number, number]) | undefined;
+    let target = canvas;
+    if (level) {
+      const tilt = pageTilt(canvas);
+      if (Math.abs(tilt) >= (MIN_TILT * Math.PI) / 180) {
+        const s = straighten(canvas.width, canvas.height, tilt);
+        target = document.createElement("canvas");
+        target.width = s.outWidth;
+        target.height = s.outHeight;
+        const ctx = target.getContext("2d")!;
+        ctx.fillStyle = "#fff";
+        ctx.fillRect(0, 0, target.width, target.height);
+        ctx.setTransform(...s.matrix);
+        ctx.drawImage(canvas, 0, 0);
+        toOriginal = s.toOriginal;
+      }
+    }
+    const png = await new Promise<Blob>((resolve, reject) => target.toBlob(blob => {
       if (blob) resolve(blob);
       else reject(new Error("Couldn't prepare the scan image."));
     }));
@@ -48,11 +67,35 @@ async function readWords(page: PDFPageProxy, worker: OcrWorker, signal: AbortSig
     const { data } = await worker.recognize(bytes, {}, { blocks: true, text: false });
     signal.throwIfAborted();
     const lines = (data.blocks ?? []).flatMap(block => block.paragraphs.flatMap(p => p.lines));
-    return toItems(lines, viewport);
+    return toItems(toOriginal ? lines.map(line => lineToOriginal(line, toOriginal)) : lines, viewport);
   } finally {
     signal.removeEventListener("abort", cancel);
     canvas.width = canvas.height = 0;
   }
+}
+
+/** How far a rendered page is tilted, in radians, judged from a small copy of it. */
+function pageTilt(canvas: HTMLCanvasElement) {
+  const k = Math.min(1, 900 / Math.max(canvas.width, canvas.height));
+  const small = document.createElement("canvas");
+  small.width = Math.max(1, Math.round(canvas.width * k));
+  small.height = Math.max(1, Math.round(canvas.height * k));
+  const ctx = small.getContext("2d", { willReadFrequently: true })!;
+  ctx.drawImage(canvas, 0, 0, small.width, small.height);
+  const { data } = ctx.getImageData(0, 0, small.width, small.height);
+  let total = 0;
+  for (let i = 0; i < data.length; i += 4) total += data[i] * 0.3 + data[i + 1] * 0.59 + data[i + 2] * 0.11;
+  const cutoff = (total / (data.length / 4)) * 0.6;
+  const dark: number[] = [];
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i] * 0.3 + data[i + 1] * 0.59 + data[i + 2] * 0.11 < cutoff) {
+      const p = i / 4;
+      dark.push(p % small.width, Math.floor(p / small.width));
+    }
+  }
+  const height = small.height;
+  small.width = small.height = 0;
+  return estimateTilt(dark, height);
 }
 
 /** Retain only sparse native text; typed pages can be skipped without accumulating their entire text. */
@@ -148,11 +191,10 @@ export function recognizeScannedPages(bus: EventBus, viewer: PDFViewer, language
       page = await pdf.getPage(n);
       signal.throwIfAborted();
       const session = ocrSession(pdf);
-      if (session?.pages.has(n) || session?.embedded.has(n)) {
-        if (force) say(`Page ${n} already has recognized text, so there was nothing to do.`, 7000);
-        return;
-      }
-      const native = (await sparseNativeText(page, signal)) ?? (force ? [] : null);
+      // A page already read by Folio can be read again by hand; its new text then replaces the old.
+      const redo = force && !!(session?.pages.has(n) || session?.embedded.has(n));
+      if (!force && (session?.pages.has(n) || session?.embedded.has(n))) return;
+      const native = redo ? [] : (await sparseNativeText(page, signal)) ?? (force ? [] : null);
       if (!native) return;
       signal.throwIfAborted();
       if (!force && !(await hasPageImage(page))) return;
@@ -171,17 +213,18 @@ export function recognizeScannedPages(bus: EventBus, viewer: PDFViewer, language
       else if (n === viewer.currentPageNumber) updateStatus();
       worker ??= startOcrWorker(signal, languages).catch(error => { workerStartFailed = true; missingPackMessage = error instanceof MissingScanPack ? error.message : undefined; throw error; });
       const ready = await worker;
-      let items = await readWords(page, ready, signal, force ? 3200 : 2400, force ? 4 : 3);
+      let items = await readWords(page, ready, signal, force ? 3200 : 2400, force ? 4 : 3, force);
       if (force && !items.length) {
         // Nothing came back: try again as loose lines of text, which copes better with tilted or uneven pages.
         await ready.setParameters({ tessedit_pageseg_mode: "11" as PSM });
-        try { items = await readWords(page, ready, signal, 3200, 4); }
+        try { items = await readWords(page, ready, signal, 3200, 4, true); }
         finally { await ready.setParameters({ tessedit_pageseg_mode: "3" as PSM }).catch(() => {}); }
       }
       const newItems = dropDuplicates(items, native.map(boxOf));
       signal.throwIfAborted();
       if (newItems.length && session) {
-        session.record(n, newItems);
+        if (redo) session.replace(n, newItems);
+        else session.record(n, newItems);
         if (force) say(`Page ${n} read: found ${newItems.length} pieces of text. You can now select and search it.`, 8000);
         // Rebuild through pdf.js so its text spans and find-highlighter map stay in sync.
         if (view.renderingState !== 0) {
@@ -249,8 +292,7 @@ export function recognizeScannedPages(bus: EventBus, viewer: PDFViewer, language
     stop,
     /** Read one page by hand (the reader's current page unless told otherwise), even if it was skipped or came back empty. */
     forcePage(n = viewer.currentPageNumber) {
-      if (signal.aborted || ocrSession(pdf)?.embedded.has(n)) return;
-      if (ocrSession(pdf)?.pages.has(n)) { say(`Page ${n} already has recognized text, so there was nothing to do.`, 7000); return; }
+      if (signal.aborted) return;
       if (workerStartFailed) { worker = undefined; workerStartFailed = false; }
       notices.delete(n);
       forced.add(n);

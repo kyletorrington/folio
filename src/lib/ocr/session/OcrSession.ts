@@ -16,6 +16,8 @@ export class OcrSession {
   readonly pages = new Map<number, unknown[]>();
   /** Pages whose recognized text is already inside the PDF itself, because it is a copy that Folio saved. */
   readonly embedded = new Set<number>();
+  /** Pages read again by hand: their new text replaces whatever recognized text the page had, in the viewer and in the next copy saved. */
+  readonly replaced = new Set<number>();
   /** Bumped whenever a page gains text, so caches built from page text know to refresh. */
   version = 0;
   #key: string | null;
@@ -41,7 +43,10 @@ export class OcrSession {
         const original = page.streamTextContent.bind(page) as () => ReadableStream;
         page.streamTextContent = ((params?: object) => {
           const items = this.pages.get(n);
-          const source = (original as (p?: object) => ReadableStream)(params);
+          // A page read again hides the recognized text saved inside the file, which is what the new reading replaces.
+          const source = this.replaced.has(n) && this.embedded.has(n)
+            ? new ReadableStream({ start: (c) => c.close() })
+            : (original as (p?: object) => ReadableStream)(params);
           // The PDF's own text (a stamp, a header) stays; recognized words follow it.
           return items?.length ? withRecognized(source, items, STYLES) : source;
         }) as typeof page.streamTextContent;
@@ -59,6 +64,16 @@ export class OcrSession {
   record(page: number, items: unknown[]) {
     if (this.#destroyed || !items.length || this.pages.has(page) || this.embedded.has(page)) return;
     this.pages.set(page, items);
+    if (this.#key) void saveOcrPage(this.#key, page, items, this.#epoch, this.#languages);
+    this.version++;
+    for (const listener of this.#pageListeners) listener(page);
+  }
+
+  /** Swap a page's recognized text for a fresh reading of it. */
+  replace(page: number, items: unknown[]) {
+    if (this.#destroyed || !items.length) return;
+    this.pages.set(page, items);
+    this.replaced.add(page);
     if (this.#key) void saveOcrPage(this.#key, page, items, this.#epoch, this.#languages);
     this.version++;
     for (const listener of this.#pageListeners) listener(page);

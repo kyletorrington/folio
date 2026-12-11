@@ -215,3 +215,19 @@ describe("embedRecognizedText", () => {
     await expect(embed(new Uint8Array([1, 2, 3]), [[1, [word("a", 72, 700, 10)]]])).rejects.toThrow();
   });
 });
+
+describe("reading a page again", () => {
+  it("replaces the old invisible text instead of stacking a second layer", async () => {
+    const first = await embedRecognizedText(await blank(1), new Map([[1, [word("old", 72, 700, 30)]]]), new Set());
+    const second = await embedRecognizedText(first.bytes, new Map([[1, [word("fresh", 72, 700, 40)]]]), new Set([1]), new Set([1]));
+    const content = await contentOf(second.bytes);
+    expect(content.match(/\sTr\s/g)?.length ?? content.match(/3 Tr/g)?.length).toBe(1);
+    expect(content).toContain("<66726573");
+    expect(content).not.toContain("<6f6c64");
+  });
+  it("leaves pages that weren't read again alone", async () => {
+    const first = await embedRecognizedText(await blank(2), new Map([[1, [word("one", 72, 700, 30)]], [2, [word("two", 72, 700, 30)]]]), new Set());
+    const second = await embedRecognizedText(first.bytes, new Map([[1, [word("new", 72, 700, 30)]]]), new Set([1, 2]), new Set([1]));
+    expect(await contentOf(second.bytes, 1)).toBe(await contentOf(first.bytes, 1));
+  });
+});

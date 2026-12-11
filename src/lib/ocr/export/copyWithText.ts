@@ -35,7 +35,8 @@ export async function copyWithText(session: OcrSession | null, bytes: Uint8Array
     if (problem) return { bytes, embedded: false, problem };
     const pages = order ? new Map(order.flatMap((source, i) => session.pages.has(source) ? [[i + 1, session.pages.get(source)!] as const] : [])) : session.pages;
     const embedded = order ? new Set(order.flatMap((source, i) => session.embedded.has(source) ? [i + 1] : [])) : session.embedded;
-    const result = await embedRecognizedText(bytes, pages, embedded);
+    const replaced = order ? new Set(order.flatMap((source, i) => session.replaced.has(source) ? [i + 1] : [])) : session.replaced;
+    const result = await embedRecognizedText(bytes, pages, embedded, replaced);
     return { bytes: result.bytes, embedded: result.embedded, ...(result.unsupported && { problem: "characters" as const }) };
   } catch {
     return { bytes, embedded: false, problem: "failed" };

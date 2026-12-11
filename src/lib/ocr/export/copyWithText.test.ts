@@ -28,7 +28,7 @@ function sessionFor({ info = {}, fields = null, reading }: FakeDocument = {}, pa
     getMetadata: vi.fn(async () => { if (reading) throw reading; return { info }; }),
     getFieldObjects: vi.fn(async () => fields),
   };
-  return { pdf, pages: new Map(pages), embedded: new Set(embedded) } as unknown as OcrSession & { pdf: typeof pdf };
+  return { pdf, pages: new Map(pages), embedded: new Set(embedded), replaced: new Set<number>() } as unknown as OcrSession & { pdf: typeof pdf };
 }
 
 // (Braces: a function returned from beforeEach would be run afterwards as cleanup, and this one would be the mock itself.)
@@ -50,7 +50,7 @@ describe("copyWithText", () => {
     const copy = await copyWithText(session, bytes);
     expect(copy.embedded).toBe(true);
     expect(copy.problem).toBeUndefined();
-    expect(embedRecognizedText).toHaveBeenCalledWith(bytes, session.pages, session.embedded);
+    expect(embedRecognizedText).toHaveBeenCalledWith(bytes, session.pages, session.embedded, session.replaced);
     const page = await (await openPdf(copy.bytes)).getPage(1);
     expect(((await page.getTextContent()).items as { str: string }[]).map((i) => i.str)).toEqual(["recognized"]);
   });
@@ -66,7 +66,7 @@ describe("copyWithText", () => {
     const page2 = await (await pdf.getPage(2)).getTextContent();
     expect(page1.items.map(item => "str" in item ? item.str : "").join("")).toContain("second");
     expect(page2.items.map(item => "str" in item ? item.str : "").join("")).toContain("first");
-    expect(embedRecognizedText).toHaveBeenCalledWith(expect.any(Uint8Array), expect.any(Map), new Set([2]));
+    expect(embedRecognizedText).toHaveBeenCalledWith(expect.any(Uint8Array), expect.any(Map), new Set([2]), new Set());
   });
 
   it("remaps embedded page metadata even when no newly recognized text exists", async () => {
@@ -75,7 +75,7 @@ describe("copyWithText", () => {
     doc.addPage([612, 792]);
     const copy = await copyWithText(sessionFor({}, [], [1]), await doc.save(), [2, 1]);
     expect(copy.embedded).toBe(true);
-    expect(embedRecognizedText).toHaveBeenCalledWith(expect.any(Uint8Array), new Map(), new Set([2]));
+    expect(embedRecognizedText).toHaveBeenCalledWith(expect.any(Uint8Array), new Map(), new Set([2]), new Set());
   });
 
   it("goes ahead for a document with form fields that aren't signatures, or none", async () => {
@@ -142,7 +142,7 @@ describe("savedMessage", () => {
 // reports for real files (a stand-in could only repeat what we assumed).
 describe("copyWithText with real files", () => {
   const realSession = async (bytes: Uint8Array, password?: string) =>
-    ({ pdf: await openPdf(bytes, password), pages: new Map([[1, [word]]]), embedded: new Set<number>() }) as unknown as OcrSession;
+    ({ pdf: await openPdf(bytes, password), pages: new Map([[1, [word]]]), embedded: new Set<number>(), replaced: new Set<number>() }) as unknown as OcrSession;
 
   /** A page with a signature field: blank, or holding a signature (a placeholder: nothing checks it). */
   async function withSignatureField(signed: boolean) {
