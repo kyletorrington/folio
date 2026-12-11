@@ -1,8 +1,8 @@
 {
   "name": "folio-pdf-reader",
   "private": true,
-  "version": "1.16.1",
-  "folioUpdates": false,
+  "version": "1.16.2",
+  "folioUpdates": true,
   "type": "module",
   "scripts": {
     "assets": "node scripts/copy-pdfjs-assets.mjs && node scripts/copy-ocr-assets.mjs",
@@ -173,6 +173,8 @@
       ],
       "identity": "-",
       "hardenedRuntime": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
       "extendInfo": {
         "NSMicrophoneUsageDescription": "Folio uses the microphone only while you dictate a question to Ask AI."
       },

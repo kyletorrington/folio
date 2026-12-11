@@ -1,0 +1,141 @@
+# Releases for this fork (kyletorrington/folio): a signed, notarized Mac app and a Windows installer, published on
+# this repository's releases page. Installed copies read latest.yml / latest-mac.yml from there and update themselves.
+#
+# Separate from release-build.yml, which belongs to the original project and needs its Linux signing key.
+#
+# To release: raise "version" in package.json and package-lock.json, push to kyle/main, then run this workflow
+# (Actions → Fork release → Run workflow, or `gh workflow run fork-release.yml --ref kyle/main`).
+#
+# Secrets, in the release-macos environment (only kyle/main can use it): MAC_CERTIFICATE_P12_BASE64,
+# MAC_CERTIFICATE_PASSWORD, APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID.
+name: Fork release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: fork-release
+
+jobs:
+  verify:
+    if: github.repository == 'kyletorrington/folio' && github.ref == 'refs/heads/kyle/main'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: This version isn't released yet
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(node --print 'require("./package.json").version')"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" > /dev/null 2>&1; then
+            echo "::error::$tag already exists. Raise the version in package.json first."; exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - &setup-node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  windows:
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - *checkout
+      - *setup-node
+      - run: npm ci
+      - run: npm run build
+      - run: npx electron-builder --win nsis --publish never
+      - name: Packaged app starts
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "release/win-unpacked/Folio.exe" -PassThru
+          Start-Sleep -Seconds 20
+          if ($p.HasExited) { throw "Folio exited with code $($p.ExitCode)" }
+          Stop-Process -Id $p.Id -Force
+      - uses: actions/upload-artifact@v7
+        with:
+          name: folio-windows
+          overwrite: true
+          if-no-files-found: error
+          path: |
+            release/Folio-Setup.exe
+            release/Folio-Setup.exe.blockmap
+            release/latest.yml
+
+  macos:
+    needs: verify
+    environment: release-macos
+    runs-on: macos-latest
+    steps:
+      - *checkout
+      - *setup-node
+      - run: npm ci
+      - run: npm run build
+      - name: Package, sign and notarize
+        env:
+          CSC_LINK: ${{ secrets.MAC_CERTIFICATE_P12_BASE64 }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for name in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+            [ -n "${!name}" ] || { echo "::error::The secret for $name is missing from the release-macos environment."; exit 1; }
+          done
+          # folioMacSigned lets the app install its own updates, which macOS only allows for Developer ID builds.
+          npx electron-builder --mac -c.mac.identity="AIRCOUNSEL LTD ($APPLE_TEAM_ID)" -c.mac.hardenedRuntime=true \
+            -c.mac.notarize=true -c.extraMetadata.folioMacSigned=true --publish never
+      - name: Signed, notarized, and starts
+        run: |
+          app=release/mac-universal/Folio.app
+          codesign --verify --deep --strict --verbose=2 "$app"
+          xcrun stapler validate "$app"
+          spctl --assess --type execute --verbose=2 "$app"
+          "$app/Contents/MacOS/Folio" > app.log 2>&1 &
+          pid=$!
+          sleep 20
+          if ! kill -0 "$pid"; then cat app.log; exit 1; fi
+          kill "$pid"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: folio-macos
+          overwrite: true
+          if-no-files-found: error
+          path: |
+            release/Folio-mac.dmg
+            release/Folio-mac.dmg.blockmap
+            release/Folio-mac.zip
+            release/Folio-mac.zip.blockmap
+            release/latest-mac.yml
+
+  publish:
+    needs: [verify, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: files
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          notes=$(printf '%s\n' "**Mac:** download **Folio-mac.dmg**, open it, and drag Folio into Applications." "" \
+            "**Windows:** download and run **Folio-Setup.exe**." "" "After that, Folio updates itself.")
+          gh release create "$TAG" files/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Folio ${TAG#v}" --notes "$notes" --latest

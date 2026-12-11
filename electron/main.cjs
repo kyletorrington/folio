@@ -51,7 +51,7 @@ const TITLEBAR = {
 
 const IS_MAC = process.platform === "darwin";
 const IS_LINUX = process.platform === "linux";
-const RELEASES_PAGE = "https://github.com/Forward-Future/folio-releases/releases/latest";
+const RELEASES_PAGE = "https://github.com/kyletorrington/folio/releases/latest";
 
 protocol.registerSchemesAsPrivileged([
   { scheme: "app", privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
@@ -125,7 +125,7 @@ function logConvert(msg) {
 }
 
 // ── Auto-update ──────────────────────────────────────────────────────
-// Installed copies check GitHub Releases (Forward-Future/folio-releases, see "publish" in package.json)
+// Installed copies check GitHub Releases (this fork's, kyletorrington/folio; see "publish" in package.json)
 // on launch and every few hours, download new versions in the background, and install them on quit
 // or when the user clicks "Restart" in the update banner. Progress is shown on the home screen and
 // logged to update.log in the app's user-data folder.
@@ -220,7 +220,7 @@ function setupAutoUpdate() {
     updateStatus = { state: "unsupported", message: "system" };
     return;
   }
-  // Personal fork: never pull official releases, which would overwrite local changes. Set folioUpdates: true to re-enable.
+  // Updates come from this fork's own releases, never the official ones. Set folioUpdates: false to turn them off.
   if (require("../package.json").folioUpdates === false) {
     updateStatus = { state: "unsupported" };
     return;
