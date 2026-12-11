@@ -183,7 +183,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
   }), []);
   const persistRef = useRef(false);
   const ocrRef = useRef<OcrSession | null>(null);
-  const pageOcrRef = useRef<{ retry(): void } | null>(null);
+  const pageOcrRef = useRef<{ retry(): void; forcePage(n?: number): void } | null>(null);
   const dirtyRef = useRef(false);
   const exporting = useRef<PDFDocumentProxy | null>(null);
   const savingCopy = useRef(false);
@@ -1599,6 +1599,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
                     { kind: "action", icon: "print", label: "Print", shortcut: keys("Ctrl P"), onSelect: print },
                     { kind: "action", icon: "info", label: "Document info", onSelect: () => setDialog("info") },
                     { kind: "action", icon: "search", label: "Recognize text", onSelect: () => pageOcrRef.current?.retry() },
+                    { kind: "action", icon: "search", label: "OCR this page", onSelect: () => pageOcrRef.current?.forcePage() },
                     { kind: "divider" },
                     { kind: "toggle", icon: "moon", label: "PDF dark mode", checked: night, onSelect: () => setNightTo(!night) },
                     { kind: "action", icon: "expand", label: "Focus mode", shortcut: "F", onSelect: toggleFocus },

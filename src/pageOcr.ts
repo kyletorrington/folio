@@ -1,6 +1,6 @@
 import type { ScanLanguage } from "./scanLanguage";
 import { AnnotationMode, OPS, type PDFPageProxy } from "pdfjs-dist";
-import type { Worker as OcrWorker } from "tesseract.js";
+import type { PSM, Worker as OcrWorker } from "tesseract.js";
 import { startOcrWorker, MissingScanPack } from "./ocrWorker";
 import { ocrSession } from "./lib/ocr/session/OcrSession";
 import { toItems } from "./lib/ocr/text/words";
@@ -21,11 +21,11 @@ async function hasPageImage(page: PDFPageProxy) {
   return fnArray.some(op => IMAGE_OPS.has(op));
 }
 
-async function readWords(page: PDFPageProxy, worker: OcrWorker, signal: AbortSignal): Promise<ReturnType<typeof toItems>> {
+async function readWords(page: PDFPageProxy, worker: OcrWorker, signal: AbortSignal, maxSide = 2400, maxScale = 3): Promise<ReturnType<typeof toItems>> {
   signal.throwIfAborted();
   // Read at a consistent resolution even in fit-page mode. Bound both dimensions on oversized scans.
   const base = page.getViewport({ scale: 1 });
-  const scale = Math.min(3, 2400 / Math.max(base.width, base.height));
+  const scale = Math.min(maxScale, maxSide / Math.max(base.width, base.height));
   const viewport = page.getViewport({ scale });
   const canvas = document.createElement("canvas");
   canvas.width = Math.ceil(viewport.width);
@@ -99,6 +99,8 @@ export function recognizeScannedPages(bus: EventBus, viewer: PDFViewer, language
   let worker: Promise<OcrWorker> | undefined;
   let workerStartFailed = false;
   let missingPackMessage: string | undefined;
+  /** Pages the reader asked to read by hand: they skip the scan checks and get a second, sparser attempt. */
+  const forced = new Set<number>();
 
   function updateStatus() {
     const n = viewer.currentPageNumber;
@@ -128,6 +130,7 @@ export function recognizeScannedPages(bus: EventBus, viewer: PDFViewer, language
     const n = nextPage;
     nextPage = n % pdf.numPages + 1;
     pending.delete(n);
+    const force = forced.delete(n);
     active = n;
     const view: PDFPageView = viewer.getPageView(n - 1);
     let page: PDFPageProxy | undefined;
@@ -136,11 +139,11 @@ export function recognizeScannedPages(bus: EventBus, viewer: PDFViewer, language
       signal.throwIfAborted();
       const session = ocrSession(pdf);
       if (session?.pages.has(n) || session?.embedded.has(n)) return;
-      const native = await sparseNativeText(page, signal);
+      const native = (await sparseNativeText(page, signal)) ?? (force ? [] : null);
       if (!native) return;
       signal.throwIfAborted();
-      if (!(await hasPageImage(page))) return;
-      const scan = await isScanLike(native.length, textCover(native, page.view as Box), async () => {
+      if (!force && !(await hasPageImage(page))) return;
+      const scan = force || await isScanLike(native.length, textCover(native, page.view as Box), async () => {
         const { fnArray, argsArray } = await page!.getOperatorList({ annotationMode: AnnotationMode.DISABLE });
         return imageCover(fnArray, argsArray, OPS, page!.view as Box);
       });
@@ -153,7 +156,14 @@ export function recognizeScannedPages(bus: EventBus, viewer: PDFViewer, language
       recognizing = true;
       if (n === viewer.currentPageNumber) updateStatus();
       worker ??= startOcrWorker(signal, languages).catch(error => { workerStartFailed = true; missingPackMessage = error instanceof MissingScanPack ? error.message : undefined; throw error; });
-      const items = await readWords(page, await worker, signal);
+      const ready = await worker;
+      let items = await readWords(page, ready, signal, force ? 3200 : 2400, force ? 4 : 3);
+      if (force && !items.length) {
+        // Nothing came back: try again as loose lines of text, which copes better with tilted or uneven pages.
+        await ready.setParameters({ tessedit_pageseg_mode: "11" as PSM });
+        try { items = await readWords(page, ready, signal, 3200, 4); }
+        finally { await ready.setParameters({ tessedit_pageseg_mode: "3" as PSM }).catch(() => {}); }
+      }
       const newItems = dropDuplicates(items, native.map(boxOf));
       signal.throwIfAborted();
       if (newItems.length && session) {
@@ -218,6 +228,19 @@ export function recognizeScannedPages(bus: EventBus, viewer: PDFViewer, language
   schedule();
   return {
     stop,
+    /** Read one page by hand (the reader's current page unless told otherwise), even if it was skipped or came back empty. */
+    forcePage(n = viewer.currentPageNumber) {
+      if (signal.aborted || ocrSession(pdf)?.embedded.has(n)) return;
+      if (ocrSession(pdf)?.pages.has(n)) { onStatus(`Page ${n} already has recognized text.`); return; }
+      if (workerStartFailed) { worker = undefined; workerStartFailed = false; }
+      notices.delete(n);
+      forced.add(n);
+      pending.add(n);
+      nextPage = n;
+      onPhase("running");
+      updateStatus();
+      schedule();
+    },
     retry() {
       if (signal.aborted) return;
       if (workerStartFailed) { worker = undefined; workerStartFailed = false; }
