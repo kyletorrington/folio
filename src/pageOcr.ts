@@ -101,8 +101,18 @@ export function recognizeScannedPages(bus: EventBus, viewer: PDFViewer, language
   let missingPackMessage: string | undefined;
   /** Pages the reader asked to read by hand: they skip the scan checks and get a second, sparser attempt. */
   const forced = new Set<number>();
+  /** A message about a by-hand read, shown over the usual status until it times out. */
+  let note: string | undefined;
+  let noteTimer: number | undefined;
+  function say(text: string | undefined, forMs = 0) {
+    note = text;
+    window.clearTimeout(noteTimer);
+    if (text && forMs) noteTimer = window.setTimeout(() => { note = undefined; updateStatus(); }, forMs);
+    updateStatus();
+  }
 
   function updateStatus() {
+    if (note) { onStatus(note); return; }
     const n = viewer.currentPageNumber;
     const view: PDFPageView = viewer.getPageView(n - 1);
     const layer = view.textLayer?.div;
@@ -138,7 +148,10 @@ export function recognizeScannedPages(bus: EventBus, viewer: PDFViewer, language
       page = await pdf.getPage(n);
       signal.throwIfAborted();
       const session = ocrSession(pdf);
-      if (session?.pages.has(n) || session?.embedded.has(n)) return;
+      if (session?.pages.has(n) || session?.embedded.has(n)) {
+        if (force) say(`Page ${n} already has recognized text, so there was nothing to do.`, 7000);
+        return;
+      }
       const native = (await sparseNativeText(page, signal)) ?? (force ? [] : null);
       if (!native) return;
       signal.throwIfAborted();
@@ -154,7 +167,8 @@ export function recognizeScannedPages(bus: EventBus, viewer: PDFViewer, language
         return;
       }
       recognizing = true;
-      if (n === viewer.currentPageNumber) updateStatus();
+      if (force) say(`Reading page ${n}… this can take up to a minute.`);
+      else if (n === viewer.currentPageNumber) updateStatus();
       worker ??= startOcrWorker(signal, languages).catch(error => { workerStartFailed = true; missingPackMessage = error instanceof MissingScanPack ? error.message : undefined; throw error; });
       const ready = await worker;
       let items = await readWords(page, ready, signal, force ? 3200 : 2400, force ? 4 : 3);
@@ -168,6 +182,7 @@ export function recognizeScannedPages(bus: EventBus, viewer: PDFViewer, language
       signal.throwIfAborted();
       if (newItems.length && session) {
         session.record(n, newItems);
+        if (force) say(`Page ${n} read: found ${newItems.length} pieces of text. You can now select and search it.`, 8000);
         // Rebuild through pdf.js so its text spans and find-highlighter map stay in sync.
         if (view.renderingState !== 0) {
           view.reset({ keepAnnotationLayer: true, keepAnnotationEditorLayer: true, keepCanvasWrapper: true });
@@ -175,15 +190,18 @@ export function recognizeScannedPages(bus: EventBus, viewer: PDFViewer, language
         }
       } else {
         notices.set(n, "noWords");
+        if (force) say(`Couldn't read any text on page ${n}, even after a second try.`, 10000);
       }
     } catch (error) {
       if (!signal.aborted) {
         notices.set(n, "ocrError");
+        if (force) say(missingPackMessage ?? `OCR failed on page ${n}: ${error instanceof Error ? error.message : String(error)}`, 10000);
         console.warn("Page OCR failed", error);
       }
     } finally {
       active = 0;
       recognizing = false;
+      if (force && note && /…/.test(note)) say(undefined);
       if (!signal.aborted) {
         // Background renders aren't in the viewer's page buffer, so it won't release their images for us.
         if (!viewer.getCachedPageViews().has(view)) page?.cleanup();
@@ -219,6 +237,7 @@ export function recognizeScannedPages(bus: EventBus, viewer: PDFViewer, language
   const stop = () => {
     controller.abort();
     window.clearTimeout(timer);
+    window.clearTimeout(noteTimer);
     pending.clear();
     onStatus(null);
     void worker?.then(w => w.terminate()).catch(() => {});
@@ -231,15 +250,17 @@ export function recognizeScannedPages(bus: EventBus, viewer: PDFViewer, language
     /** Read one page by hand (the reader's current page unless told otherwise), even if it was skipped or came back empty. */
     forcePage(n = viewer.currentPageNumber) {
       if (signal.aborted || ocrSession(pdf)?.embedded.has(n)) return;
-      if (ocrSession(pdf)?.pages.has(n)) { onStatus(`Page ${n} already has recognized text.`); return; }
+      if (ocrSession(pdf)?.pages.has(n)) { say(`Page ${n} already has recognized text, so there was nothing to do.`, 7000); return; }
       if (workerStartFailed) { worker = undefined; workerStartFailed = false; }
       notices.delete(n);
       forced.add(n);
       pending.add(n);
       nextPage = n;
+      say(`Starting OCR on page ${n}…`);
       onPhase("running");
-      updateStatus();
       schedule();
+      // If something else is busy, say so instead of looking dead.
+      if (active) say(`OCR on page ${n} is queued behind page ${active}…`);
     },
     retry() {
       if (signal.aborted) return;

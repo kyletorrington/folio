@@ -600,6 +600,19 @@ kbd {
   pointer-events: none;
 }
 .page-text-status button { margin-left: 8px; pointer-events: auto; }
+.page-text-status.busy::before {
+  content: "";
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  margin-right: 8px;
+  vertical-align: -1px;
+  border: 2px solid var(--line);
+  border-top-color: var(--text);
+  border-radius: 50%;
+  animation: page-text-spin 0.8s linear infinite;
+}
+@keyframes page-text-spin { to { transform: rotate(360deg); } }
 .page-text-status:empty { opacity: 0; }
 /* Only the page drawing is darkened; images are restored on top by an unfiltered overlay (nightImages.ts). */
 .app[data-night] .pdfViewer .page .canvasWrapper > canvas:not(.folio-image-overlay),

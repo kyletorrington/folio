@@ -1668,7 +1668,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
               if (!copy || docRef.current !== doc) throw new Error("The document changed. Try again.");
               return copy.bytes;
             }} apply={async (bytes, change) => docRef.current === doc && !!await openBytes(doc.name, bytes, undefined, opening.current!.signal, undefined, { doc, change })} />}
-          {doc && <div className="page-text-status" role="status">{textStatus}{textStatus?.startsWith("Text unavailable") && <button onClick={() => pageOcrRef.current?.retry()}>Try again</button>}</div>}
+          {doc && <div className={`page-text-status${textStatus?.endsWith("…") || textStatus?.includes("… ") ? " busy" : ""}`} role="status">{textStatus}{textStatus?.startsWith("Text unavailable") && <button onClick={() => pageOcrRef.current?.retry()}>Try again</button>}</div>}
 
           {doc && searchOpen && (
             <>
